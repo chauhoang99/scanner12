@@ -10,7 +10,7 @@ BASE = 'https://api-fxpractice.oanda.com/v3'
 SECONDS = {'M1':60,'M5':300,'M15':900,'M30':1800,'H1':3600,'H2':7200,'H3':10800,'H4':14400,'H6':21600,'H8':28800,'H12':43200,'D':86400,'W':604800}
 STRATS = ['1', '2U', '2D', '3']
 OUTCOMES = [s+c for s in STRATS for c in 'GR']
-PATTERNS = [f'{s}-{v}-{t}' for s in OUTCOMES for v in 'UDS' for t in 'UDS']
+PATTERNS = [f'{s}-{v}-{t}' for s in STRATS for v in 'UDS' for t in 'UDS']
 
 def zone(price, low, high):
     relative = (price-low)/(high-low)
@@ -124,7 +124,7 @@ def analyze(h, tolerance=0.0):
     a['VPOC move'] = movement(a.vpoc, tolerance)
     a['TPOC move'] = movement(a.tpoc, tolerance)
     a['Strat color'] = a['Strat'] + a['Color']
-    a['Pattern'] = (a['Strat color'] + '-' + a['VPOC move'] + '-' + a['TPOC move']).where(a['Color'].isin(['G','R']))
+    a['Pattern'] = a['Strat'] + '-' + a['VPOC move'] + '-' + a['TPOC move']
     a['Next Strat'] = a['Strat'].shift(-1)
     a['Next Color'] = a['Color'].shift(-1)
     a['Next outcome'] = a['Strat color'].shift(-1)
@@ -154,8 +154,8 @@ def summarize(samples):
 
 def main():
     st.set_page_config(page_title='Strat + POC movement research', layout='wide')
-    st.title('Strat + candle color + VPOC/TPOC movement')
-    st.caption('Pattern: Strat/color – VPOC movement – TPOC movement. U = higher, D = lower, S = same. Historical frequencies only.')
+    st.title('Strat + VPOC/TPOC movement')
+    st.caption('Pattern: Strat – VPOC movement – TPOC movement. Outcome: next Strat/color. U = higher, D = lower, S = same. Historical frequencies only.')
     with st.sidebar:
         try:
             token = str(st.secrets.get('OANDA_API_KEY','')).strip()
@@ -177,7 +177,7 @@ def main():
         count = st.number_input('Historical completed candles', min_value=100,max_value=50000,value=5000,step=100)
         minimum = st.number_input('Minimum samples', min_value=1,value=30)
         tolerance = st.number_input('Same POC tolerance (absolute price units)',min_value=0.0,value=0.0,format='%.8f',step=0.00001)
-        st.caption(f'Lower timeframe: {ltf} | 10 TPOC bins | 72 possible states')
+        st.caption(f'Lower timeframe: {ltf} | 10 TPOC bins | 36 possible states')
         run = st.button('Load / refresh data',type='primary')
     key=(symbol,tf,ltf,int(count),account,token)
     if run:
@@ -203,7 +203,7 @@ def main():
         st.dataframe(row[cols],hide_index=True,column_config=config)
         if int(row.Samples.iloc[0])<minimum: st.warning('Below minimum sample threshold.')
         st.caption(f"VPOC: {a.vpoc.iloc[-2]:.8g} → {a.vpoc.iloc[-1]:.8g} | TPOC: {a.tpoc.iloc[-2]:.8g} → {a.tpoc.iloc[-1]:.8g}")
-    else: st.warning('Latest pattern unavailable: doji or missing POC data.')
+    else: st.warning('Latest pattern unavailable: missing POC data or previous candle.')
     st.subheader('Historical conditional frequencies')
     visible=summary[summary.Samples>=minimum].copy()
     sort=st.selectbox('Sort by',['Samples','Highest G/R %']+OUTCOMES+['Green','Red'])
@@ -221,7 +221,7 @@ def main():
     st.caption('Doji outcomes remain in the denominator; the eight joint G/R percentages may sum to less than 100%. Marginal Strat percentages include dojis. Strict high/low breaks are used; equality is not a break.')
     st.subheader('Recent candle classifications')
     st.dataframe(a[['time','o','h','l','c','vpoc','tpoc','intrabar_count','Strat','Color','VPOC move','TPOC move','Pattern','Next outcome']].tail(50).iloc[::-1],hide_index=True)
-    st.download_button('Download all 72 pattern statistics',summary[cols].to_csv(index=False),'strat_poc_statistics.csv','text/csv')
+    st.download_button('Download all 36 pattern statistics',summary[cols].to_csv(index=False),'strat_poc_statistics.csv','text/csv')
     st.download_button('Download historical observations',samples.to_csv(index=False),'strat_poc_observations.csv','text/csv')
     st.caption('OANDA volume is a price-update count. POC values are approximations based on available intrabars. These in-sample frequencies are not validated forecasts.')
 
