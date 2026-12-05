@@ -121,16 +121,14 @@ def analyze(h, lookback=2):
     a['next_time']=a.time.shift(-1)
     nh,nl,nc,no=(a[k].shift(-1) for k in ('h','l','c','o'))
     up=nh>a.h; down=nl<a.l
-    a['High break']=up; a['Low break']=down
-    a['High only']=up&~down; a['Low only']=down&~up
-    a['Both']=up&down; a['Neither']=~up&~down
     a['Close above']=nc>a.h; a['Close below']=nc<a.l
     a['Close inside']=~(a['Close above']|a['Close below'])
-    a['Green']=nc>no; a['Red']=nc<no; a['Doji']=nc==no
+    a['Green']=nc>no; a['Red']=nc<no
     a['Next Strat']=np.select([up&down,up,down],['3','2U','2D'],default='1')
     return a.dropna(subset=['Pattern','next_time']).copy()
 
-METRICS=['High break','Low break','High only','Low only','Both','Neither','Close above','Close below','Close inside','Green','Red','Doji']
+METRICS=['Green','Red','Close above','Close below','Close inside']
+STRAT_METRICS=['Strat '+m for m in ['1','2U','2D','3']]
 def summarize(a, lookback=2):
     rows=[]
     patterns=STATES if lookback==1 else [f'{x} → {y}' for x in STATES for y in STATES]
@@ -138,10 +136,10 @@ def summarize(a, lookback=2):
     for pattern in patterns:
         g=groups.get(pattern,a.iloc[:0]); n=len(g)
         row={'Pattern':pattern,'Samples':n}
-        for m in ['Green','Red','Doji']+[m for m in METRICS if m not in ('Green','Red','Doji')]:
+        for m in METRICS:
             row[m+' %']=100*g[m].mean() if n else np.nan
         for m in ['1','2U','2D','3']: row['Strat '+m+' %']=100*(g['Next Strat']==m).mean() if n else np.nan
-        for m in ['Green','Red','High break','Low break']:
+        for m in ['Green','Red']:
             lo,hi=wilson(g[m].sum(),n); row[m+' 95% CI']=f'{lo:.1f}–{hi:.1f}%' if n else '—'
         rows.append(row)
     return pd.DataFrame(rows)
@@ -197,14 +195,15 @@ else: st.warning('Latest pattern contains missing POC data or a doji.')
 st.subheader('Historical pattern statistics')
 visible=summary[summary.Samples>=minimum]
 st.dataframe(visible,hide_index=True,column_config={c:st.column_config.NumberColumn(format='%.2f%%') for c in summary if c.endswith(' %')})
-metric=st.selectbox('Heatmap metric',['Green','Red','Doji']+[m for m in METRICS if m not in ('Green','Red','Doji')])
+metric=st.selectbox('Heatmap metric',METRICS+STRAT_METRICS)
 if lookback==2:
     matrix=visible.assign(First=visible.Pattern.str.split(' → ').str[0],Second=visible.Pattern.str.split(' → ').str[1]).pivot(index='First',columns='Second',values=metric+' %').reindex(index=STATES,columns=STATES)
 else:
     matrix=visible.set_index('Pattern')[[metric+' %']].reindex(STATES)
 st.dataframe(matrix.style.background_gradient(cmap='Blues',vmin=0,vmax=100).format('{:.1f}%',na_rep='—'),use_container_width=True)
 st.subheader('Unconditional baseline')
-st.dataframe(pd.DataFrame([{m+' %':100*a[m].mean() for m in METRICS}]),hide_index=True)
+st.dataframe(pd.DataFrame([{**{m+' %':100*a[m].mean() for m in METRICS}, **{'Strat '+m+' %':100*(a['Next Strat']==m).mean() for m in ['1','2U','2D','3']}}]),hide_index=True)
+st.caption('Green and Red percentages use all valid pattern outcomes, including flat closes; their sum can be below 100%.')
 st.subheader('Recent candle classifications')
 st.dataframe(h.tail(30).sort_values('time',ascending=False),hide_index=True)
 st.download_button('Download all pattern statistics',summary.to_csv(index=False),'poc_statistics.csv','text/csv')
