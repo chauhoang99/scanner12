@@ -14,6 +14,8 @@ PATTERNS = ['-'.join(x) for x in product(STATES, repeat=4)]
 OUTCOMES = ['-'.join(x) for x in product(STATES, repeat=3)]
 VARIABLES = ['VPOC vs TPOC','VPOC move','TPOC move']
 MARGINALS = [f'{v} {s}' for v in VARIABLES for s in STATES]
+STRAT_TYPES = ['2U', '2D', '3', '1']
+STRAT_COLS = [f'Strat {x}' for x in STRAT_TYPES]
 
 def zone(price, low, high):
     relative = (price-low)/(high-low)
@@ -127,6 +129,11 @@ def analyze(h, tolerance=0.0):
     a['Pattern'] = state + '-' + a['Previous VPOC vs TPOC']
     a['Next outcome'] = state.shift(-1)
     a['Next time'] = a.time.shift(-1)
+    # Classify the outcome candle against the input candle's range.
+    up = a.h.shift(-1) > a.h
+    down = a.l.shift(-1) < a.l
+    valid = a[['h', 'l']].notna().all(axis=1) & a[['h', 'l']].shift(-1).notna().all(axis=1)
+    a['Next Strat'] = pd.Series(np.select([up & down, up, down], ['3', '2U', '2D'], default='1'), index=a.index).where(valid)
     for v in VARIABLES:
         a['Next '+v] = a[v].shift(-1)
     samples = a.loc[a.Pattern.notna() & a['Next outcome'].notna()].copy()
@@ -141,6 +148,9 @@ def summarize(samples):
     for i,v in enumerate(VARIABLES):
         for state in STATES:
             result[f'{v} {state}'] = rates[[o for o in OUTCOMES if o.split('-')[i]==state]].sum(axis=1,min_count=1)
+    for strat in STRAT_TYPES:
+        strat_counts = samples.loc[samples['Next Strat'].eq(strat)].groupby('Pattern').size().reindex(PATTERNS, fill_value=0)
+        result[f'Strat {strat}'] = 100 * strat_counts.div(n.replace(0, np.nan))
     result['Most frequent outcome'] = rates.fillna(-1).idxmax(axis=1).where(n>0,'—')
     result['Highest %'] = rates.max(axis=1)
     return result.rename_axis('Pattern').reset_index()
@@ -188,9 +198,9 @@ def main():
     c1,c2,c3=st.columns(3)
     c1.metric('Completed candles (excluding warmup)',max(0,len(h)-1)); c2.metric('Resolved samples',len(samples)); c3.metric('Observed patterns',int((summary.Samples>0).sum()))
     st.caption(f'{h.time.iloc[0]} — {h.time.iloc[-1]} UTC. One extra prior candle is requested for initial comparison.')
-    st.caption('U = higher, D = lower, S = same within tolerance. The same absolute tolerance applies to all four input comparisons. No color or Strat filters.')
-    cols=['Pattern','Samples']+MARGINALS+['Most frequent outcome','Highest %']
-    allcols=['Pattern','Samples']+MARGINALS+OUTCOMES+['Most frequent outcome','Highest %']
+    st.caption('U = higher, D = lower, S = same within tolerance. The same absolute tolerance applies to all four input comparisons. No color or Strat input filters. Strat probabilities describe the next candle range relative to the current candle.')
+    cols=['Pattern','Samples']+MARGINALS+STRAT_COLS+['Most frequent outcome','Highest %']
+    allcols=['Pattern','Samples']+MARGINALS+STRAT_COLS+OUTCOMES+['Most frequent outcome','Highest %']
     config={c:st.column_config.NumberColumn(format='%.2f%%') for c in allcols if c not in ('Pattern','Samples','Most frequent outcome')}
     latest=a.Pattern.iloc[-1]
     st.subheader('Latest completed pattern')
@@ -204,7 +214,7 @@ def main():
     else: st.warning('Latest pattern unavailable: missing current or previous POC data.')
     st.subheader('Historical conditional frequencies')
     visible=summary[summary.Samples>=minimum].copy()
-    sort=st.selectbox('Sort by',['Samples','Highest %']+MARGINALS+OUTCOMES)
+    sort=st.selectbox('Sort by',['Samples','Highest %']+MARGINALS+STRAT_COLS+OUTCOMES)
     visible=visible.sort_values(sort,ascending=False)
     st.dataframe(visible[cols],hide_index=True,column_config=config,use_container_width=True)
     st.subheader('Joint outcome heatmap (27 possible next states)')
@@ -214,10 +224,11 @@ def main():
     st.subheader('Baseline (all eligible historical outcomes)')
     baseline={o:100*(samples['Next outcome']==o).mean() for o in OUTCOMES}
     baseline.update({f'{v} {s}':100*(samples['Next '+v]==s).mean() for v in VARIABLES for s in STATES})
-    st.dataframe(pd.DataFrame([baseline])[MARGINALS],hide_index=True,column_config=config)
-    st.caption('Only completed candles with valid consecutive POC comparisons are counted. All 27 joint probabilities sum to 100% for nonempty patterns, as do each set of three marginal probabilities (before rounding).')
+    baseline.update({f'Strat {x}':100*samples['Next Strat'].eq(x).mean() for x in STRAT_TYPES})
+    st.dataframe(pd.DataFrame([baseline])[MARGINALS+STRAT_COLS],hide_index=True,column_config=config)
+    st.caption('Only completed candles with valid consecutive POC comparisons are counted. All 27 joint probabilities sum to 100% for nonempty patterns, as do each set of three marginal probabilities (before rounding). The four Strat probabilities also sum to 100% for valid OHLC data. Equal highs/lows are not breaks.')
     st.subheader('Recent candle classifications')
-    st.dataframe(a[['time','o','h','l','c','vpoc','tpoc','intrabar_count']+VARIABLES+['Previous VPOC vs TPOC','Pattern','Next outcome']].tail(50).iloc[::-1],hide_index=True)
+    st.dataframe(a[['time','o','h','l','c','vpoc','tpoc','intrabar_count']+VARIABLES+['Previous VPOC vs TPOC','Pattern','Next outcome','Next Strat']].tail(50).iloc[::-1],hide_index=True)
     st.download_button('Download all 81 pattern statistics',summary[allcols].to_csv(index=False),'poc_transition_statistics.csv','text/csv')
     st.download_button('Download historical observations',samples.to_csv(index=False),'poc_transition_observations.csv','text/csv')
     st.caption('OANDA volume is a price-update count. POC values are approximations based on available intrabars. These in-sample frequencies are not validated forecasts.')
