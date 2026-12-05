@@ -1,4 +1,3 @@
-import os
 import time
 import numpy as np
 import pandas as pd
@@ -9,7 +8,11 @@ from urllib3.util.retry import Retry
 
 BASE = 'https://api-fxpractice.oanda.com/v3'
 SECONDS = {'M1':60,'M5':300,'M15':900,'M30':1800,'H1':3600,'H2':7200,'H3':10800,'H4':14400,'H6':21600,'H8':28800,'H12':43200,'D':86400,'W':604800}
-STATES = ['U/D','D/U','Same']
+STATES = [t+v+c for t in 'UML' for v in 'UML' for c in 'GR']
+
+def zone(price, low, high):
+    relative = (price-low)/(high-low)
+    return 'L' if relative < 1/3 else 'M' if relative < 2/3 else 'U'
 
 def client(token):
     s = requests.Session()
@@ -80,11 +83,13 @@ def load(token, symbol, tf, ltf, count):
     if not lower: raise ValueError('No lower-timeframe candles returned.')
     l=pd.DataFrame(lower).drop_duplicates('time').sort_values('time')
     # Assign each intrabar to the preceding chart start, then reject gaps.
-    idx=np.searchsorted(h.time.astype('int64').to_numpy(),l.time.astype('int64').to_numpy(),side='right')-1
+    idx=np.searchsorted(h.time.to_numpy(dtype='datetime64[ns]'),l.time.to_numpy(dtype='datetime64[ns]'),side='right')-1
     l['parent']=idx
     l=l[l.parent>=0].copy()
-    l=l[l.time.astype('int64').to_numpy()<ends.astype('int64').to_numpy()[l.parent.to_numpy()]]
+    l=l[l.time.to_numpy(dtype='datetime64[ns]')<ends.to_numpy(dtype='datetime64[ns]')[l.parent.to_numpy()]]
     h['tpoc']=np.nan; h['vpoc']=np.nan; h['state']=None; h['intrabar_count']=0
+    h['tpoc_zone']=None; h['vpoc_zone']=None
+    h['color']=np.select([h.c>h.o,h.c<h.o],['G','R'],default='Doji')
     for i,g in l.groupby('parent',sort=False):
         low,high=h.loc[i,['l','h']]
         if high<=low or g.volume.max()<=0: continue
@@ -95,7 +100,11 @@ def load(token, symbol, tf, ltf, count):
         bins=np.clip(np.searchsorted(edges,prices,side='left')-1,0,9)
         t=int(np.bincount(bins,minlength=10).argmax())
         vrow=int(np.argmax(g.volume.to_numpy())); v=int(bins[vrow])
-        h.loc[i,['tpoc','vpoc','state','intrabar_count']]=[(edges[t]+edges[t+1])/2,prices[vrow], 'Same' if t==v else 'U/D' if t>v else 'D/U',len(g)]
+        tp, vp = (edges[t]+edges[t+1])/2, prices[vrow]
+        tz, vz = zone(tp,low,high), zone(vp,low,high)
+        color=h.at[i,'color']
+        state=tz+vz+color if color in ('G','R') else None
+        h.loc[i,['tpoc','vpoc','tpoc_zone','vpoc_zone','state','intrabar_count']]=[tp,vp,tz,vz,state,len(g)]
     return h.tail(count).reset_index(drop=True)
 
 def wilson(k,n):
@@ -105,9 +114,10 @@ def wilson(k,n):
     half=z*np.sqrt(p*(1-p)/n+z*z/(4*n*n))/d
     return (100*(center-half),100*(center+half))
 
-def analyze(h):
+def analyze(h, lookback=2):
     a=h.copy()
     a['first']=a.state.shift(1); a['second']=a.state
+    a['Pattern']=a.state if lookback==1 else a['first']+' → '+a['second']
     a['next_time']=a.time.shift(-1)
     nh,nl,nc,no=(a[k].shift(-1) for k in ('h','l','c','o'))
     up=nh>a.h; down=nl<a.l
@@ -118,35 +128,37 @@ def analyze(h):
     a['Close inside']=~(a['Close above']|a['Close below'])
     a['Green']=nc>no; a['Red']=nc<no; a['Doji']=nc==no
     a['Next Strat']=np.select([up&down,up,down],['3','2U','2D'],default='1')
-    return a.dropna(subset=['first','second','next_time']).copy()
+    return a.dropna(subset=['Pattern','next_time']).copy()
 
 METRICS=['High break','Low break','High only','Low only','Both','Neither','Close above','Close below','Close inside','Green','Red','Doji']
-def summarize(a):
+def summarize(a, lookback=2):
     rows=[]
-    for x in STATES:
-        for y in STATES:
-            g=a[(a['first']==x)&(a['second']==y)]; n=len(g)
-            row={'Pattern':f'{x} → {y}','Samples':n}
-            for m in METRICS: row[m+' %']=100*g[m].mean() if n else np.nan
-            for m in ['1','2U','2D','3']: row['Strat '+m+' %']=100*(g['Next Strat']==m).mean() if n else np.nan
-            for m in ['High break','Low break']:
-                lo,hi=wilson(g[m].sum(),n); row[m+' 95% CI']=f'{lo:.1f}–{hi:.1f}%' if n else '—'
-            rows.append(row)
+    patterns=STATES if lookback==1 else [f'{x} → {y}' for x in STATES for y in STATES]
+    groups=dict(tuple(a.groupby('Pattern')))
+    for pattern in patterns:
+        g=groups.get(pattern,a.iloc[:0]); n=len(g)
+        row={'Pattern':pattern,'Samples':n}
+        for m in ['Green','Red','Doji']+[m for m in METRICS if m not in ('Green','Red','Doji')]:
+            row[m+' %']=100*g[m].mean() if n else np.nan
+        for m in ['1','2U','2D','3']: row['Strat '+m+' %']=100*(g['Next Strat']==m).mean() if n else np.nan
+        for m in ['Green','Red','High break','Low break']:
+            lo,hi=wilson(g[m].sum(),n); row[m+' 95% CI']=f'{lo:.1f}–{hi:.1f}%' if n else '—'
+        rows.append(row)
     return pd.DataFrame(rows)
 
 st.set_page_config(page_title='POC sequence research',layout='wide')
-st.title('Two-candle POC sequence research')
+st.title('TPOC + VPOC + candle color research')
+st.caption('State order: TPOC zone, VPOC zone, candle color. U/M/L = upper/middle/lower third; G/R = green/red.')
 st.caption('Historical descriptive analysis • OANDA practice • completed midpoint candles • no order execution')
 with st.sidebar:
     try:
-        token = str(st.secrets.get("OANDA_API_KEY", "")).strip()
-        account = str(st.secrets.get("OANDA_ACCOUNT_ID", "")).strip()
+        token = str(st.secrets.get('OANDA_API_KEY', '')).strip()
+        account = str(st.secrets.get('OANDA_ACCOUNT_ID', '')).strip()
     except FileNotFoundError:
-        st.error("Streamlit secrets are missing.")
+        st.error('Streamlit secrets are missing. Configure OANDA_API_KEY in secrets.toml or Streamlit Cloud Secrets.')
         st.stop()
-
     if not token:
-        st.error("OANDA_API_KEY is missing from Streamlit secrets.")
+        st.error('OANDA_API_KEY is missing from Streamlit secrets.')
         st.stop()
     try: symbols=instruments(token,account)
     except (requests.RequestException,IndexError,KeyError) as e: st.error(f'Cannot fetch instruments: {e}'); st.stop()
@@ -158,8 +170,9 @@ with st.sidebar:
     selection=st.selectbox('Lower timeframe',options)
     ltf=auto_ltf(tf) if selection=='Auto' else selection
     count=st.number_input('Historical completed candles',min_value=100,max_value=50000,value=5000,step=100)
+    lookback=st.radio('Pattern lookback', [1,2], index=1, horizontal=True)
     minimum=st.number_input('Minimum samples',min_value=1,value=30)
-    st.caption(f'Lower timeframe: {ltf} • Pattern length: 2 • Price bins: 10')
+    st.caption(f'Lower timeframe: {ltf} • Pattern length: {lookback} • Price bins: 10')
     run=st.button('Load and analyse',type='primary')
     key=(symbol,tf,ltf,int(count),account,token)
 if run:
@@ -169,28 +182,31 @@ if run:
     except (requests.RequestException,ValueError,KeyError) as e: st.error(str(e)); st.stop()
 if 'poc_data' not in st.session_state or st.session_state['poc_data'][0]!=key:
     st.info('Select settings and click Load and analyse.'); st.stop()
-h=st.session_state['poc_data'][1]; a=analyze(h); summary=summarize(a)
+h=st.session_state['poc_data'][1]; a=analyze(h,lookback); summary=summarize(a,lookback)
 c1,c2,c3=st.columns(3)
-c1.metric('Completed candles',len(h)); c2.metric('Valid two-bar samples',len(a)); c3.metric('Missing POC candles',int(h.state.isna().sum()))
+c1.metric('Completed candles',len(h)); c2.metric('Valid pattern samples',len(a)); c3.metric('Excluded input candles',int(h.state.isna().sum()))
 st.caption(f'{h.time.min()} — {h.time.max()} (UTC). Windows overlap; Wilson intervals are nominal and do not account for serial dependence.')
-current=h.state.tail(2).tolist()
+current=h.state.tail(lookback).tolist()
 if all(pd.notna(x) for x in current):
-    label=' → '.join(current); st.subheader('Latest completed two-candle pattern: '+label)
+    label=' → '.join(current); st.subheader('Latest completed pattern: '+label)
     row=summary[summary.Pattern==label].iloc[0]
     st.write(f"Historical samples: {row['Samples']}")
     if row['Samples']<minimum: st.warning('Insufficient samples for the selected threshold.')
     st.dataframe(summary[summary.Pattern==label],hide_index=True)
-else: st.warning('Latest two candles do not both have valid POC data.')
+else: st.warning('Latest pattern contains missing POC data or a doji.')
 st.subheader('Historical pattern statistics')
 visible=summary[summary.Samples>=minimum]
 st.dataframe(visible,hide_index=True,column_config={c:st.column_config.NumberColumn(format='%.2f%%') for c in summary if c.endswith(' %')})
-metric=st.selectbox('Heatmap metric',METRICS)
-matrix=visible.assign(First=visible.Pattern.str.split(' → ').str[0],Second=visible.Pattern.str.split(' → ').str[1]).pivot(index='First',columns='Second',values=metric+' %').reindex(index=STATES,columns=STATES)
+metric=st.selectbox('Heatmap metric',['Green','Red','Doji']+[m for m in METRICS if m not in ('Green','Red','Doji')])
+if lookback==2:
+    matrix=visible.assign(First=visible.Pattern.str.split(' → ').str[0],Second=visible.Pattern.str.split(' → ').str[1]).pivot(index='First',columns='Second',values=metric+' %').reindex(index=STATES,columns=STATES)
+else:
+    matrix=visible.set_index('Pattern')[[metric+' %']].reindex(STATES)
 st.dataframe(matrix.style.background_gradient(cmap='Blues',vmin=0,vmax=100).format('{:.1f}%',na_rep='—'),use_container_width=True)
 st.subheader('Unconditional baseline')
 st.dataframe(pd.DataFrame([{m+' %':100*a[m].mean() for m in METRICS}]),hide_index=True)
 st.subheader('Recent candle classifications')
 st.dataframe(h.tail(30).sort_values('time',ascending=False),hide_index=True)
-st.download_button('Download all nine pattern statistics',summary.to_csv(index=False),'poc_statistics.csv','text/csv')
+st.download_button('Download all pattern statistics',summary.to_csv(index=False),'poc_statistics.csv','text/csv')
 st.download_button('Download historical observations',a.to_csv(index=False),'poc_observations.csv','text/csv')
 st.caption('OANDA volume counts price updates, not exchange-traded volume. POC values are approximations. Results are in-sample, not validated forecasts.')
