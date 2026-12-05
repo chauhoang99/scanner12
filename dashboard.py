@@ -138,9 +138,16 @@ st.set_page_config(page_title='POC sequence research',layout='wide')
 st.title('Two-candle POC sequence research')
 st.caption('Historical descriptive analysis • OANDA practice • completed midpoint candles • no order execution')
 with st.sidebar:
-    token=st.text_input('Practice API token',value=os.getenv('OANDA_API_KEY',''),type='password')
-    account=st.text_input('Account ID (optional)',value=os.getenv('OANDA_ACCOUNT_ID',''))
-    if not token: st.info('Enter your practice API token.'); st.stop()
+    try:
+        token = str(st.secrets.get("OANDA_API_KEY", "")).strip()
+        account = str(st.secrets.get("OANDA_ACCOUNT_ID", "")).strip()
+    except FileNotFoundError:
+        st.error("Streamlit secrets are missing.")
+        st.stop()
+
+    if not token:
+        st.error("OANDA_API_KEY is missing from Streamlit secrets.")
+        st.stop()
     try: symbols=instruments(token,account)
     except (requests.RequestException,IndexError,KeyError) as e: st.error(f'Cannot fetch instruments: {e}'); st.stop()
     if not symbols: st.error('No instruments found.'); st.stop()
