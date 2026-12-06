@@ -70,6 +70,26 @@ def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0):
             setup=None
     return d,pd.DataFrame(trades),active,ranges
 
+
+def time_range_stats(trades, hours=4, timezone='Asia/Singapore'):
+    if trades.empty:
+        return pd.DataFrame()
+    t = trades.copy()
+    local = pd.to_datetime(t['entry_time'], utc=True).dt.tz_convert(timezone)
+    t['bucket'] = (local.dt.hour // hours) * hours
+    result = t.groupby('bucket').agg(
+        samples=('R', 'size'),
+        wins=('R', lambda x: (x > 0).sum()),
+        losses=('R', lambda x: (x < 0).sum()),
+        breakeven=('R', lambda x: (x == 0).sum()),
+        win_rate=('R', lambda x: 100 * (x > 0).mean()),
+        total_R=('R', 'sum'),
+        mean_R=('R', 'mean')
+    )
+    result.index = [f'{h:02d}:00–{(h + hours) % 24:02d}:00' for h in result.index]
+    result.index.name = 'time_range'
+    return result
+
 def main():
     st.set_page_config(page_title='Volume Surge Breakout Research',layout='wide')
     st.title('Volume Surge Breakout Research')
@@ -89,6 +109,11 @@ def main():
         mult=st.number_input('Volume multiplier',1.0,20.,1.5,.1)
         cool=st.number_input('Cooldown / pre-surge average',0.1,5.,1.1,.05)
         cost=st.number_input('Round-trip cost (price units)',0.,value=0.,format='%.6f')
+        st.subheader('Time range statistics')
+        show_time_stats = st.checkbox('Show time range statistics', value=True)
+        time_interval = st.selectbox('Time interval (hours)', [1, 2, 3, 4, 6, 8, 12], index=3)
+        stats_timezone = st.selectbox('Statistics timezone', ['Asia/Singapore', 'UTC', 'America/New_York', 'Europe/London', 'Asia/Tokyo', 'Australia/Sydney'])
+        min_samples = st.number_input('Minimum time range samples', min_value=1, value=30)
         if st.button('Refresh data'): candles.clear()
     try:
         with st.spinner('Loading historical candles...'):
@@ -111,6 +136,20 @@ def main():
         st.subheader('Trade log'); st.dataframe(t,use_container_width=True)
         st.download_button('Export trade log',t.to_csv(index=False),'volume_surge_trades.csv','text/csv')
     if active: st.subheader('Unresolved historical position'); st.dataframe(pd.DataFrame([active]),use_container_width=True)
+    if total and show_time_stats:
+        st.subheader('Historical Time Range Performance')
+        st.caption(f'{stats_timezone} · {time_interval}-hour intervals · Breakout candle opening timestamps. Resolved historical observations only; breakevens included in denominator.')
+        time_stats = time_range_stats(t, time_interval, stats_timezone)
+        time_stats['sufficient_samples'] = time_stats['samples'] >= min_samples
+        st.dataframe(time_stats.style.format({'win_rate': '{:.2f}%', 'total_R': '{:.2f}', 'mean_R': '{:.3f}'}), use_container_width=True)
+        st.caption('Buckets below the sample threshold remain visible for transparency. Historical comparisons are descriptive, not validated forecasts.')
+        st.markdown('**Historical win rate (%)**')
+        st.bar_chart(time_stats['win_rate'])
+        st.markdown('**Historical mean R**')
+        st.bar_chart(time_stats['mean_R'])
+        st.download_button('Export time range statistics', time_stats.to_csv(), 'time_range_statistics.csv', 'text/csv')
+        if tf in ('D', 'W'):
+            st.info('Daily and weekly candles often share an opening hour, so intraday bucket comparisons may not be informative.')
     st.subheader('Historical chart')
     view=d.iloc[start:].tail(st.slider('Chart candles',50,1000,200))
     fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.7,.3],vertical_spacing=.05)
