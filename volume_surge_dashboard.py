@@ -44,12 +44,18 @@ def trading_day(ts):
     local = local.tz_convert('America/New_York')
     return local.date() + pd.Timedelta(days=int(local.hour >= 17))
 
-def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10):
+def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10,
+             use_range_filter=True, range_length=20, range_mult=1.5):
     d=df.copy(); d['avg']=d.volume.rolling(length).mean(); d['threshold']=d.avg*mult
-    d['surge']=d.volume>d.threshold
+    d['volume_surge'] = d.volume > d.threshold
+    d['price_range'] = d.high - d.low
+    d['avg_range'] = d.price_range.rolling(range_length).mean()
+    d['range_threshold'] = d.avg_range * range_mult
+    d['range_surge'] = d.price_range > d.range_threshold
+    d['surge'] = (d.volume_surge & d.range_surge) if use_range_filter else d.volume_surge
     trades=[]; ranges=[]; setup=None; active=None; in_cluster=False
     for i,(ts,b) in enumerate(d.iterrows()):
-        if i<start or pd.isna(b.avg): continue
+        if i<start or pd.isna(b.avg) or (use_range_filter and pd.isna(b.avg_range)): continue
         surge=bool(b.surge)
         day = trading_day(ts)
         # Expire pending ranges at the session boundary; never merge
@@ -108,22 +114,28 @@ def main():
         n=st.number_input('Historical candles',100,50000,5000,100)
         length=st.number_input('Average volume length',1,500,20)
         mult=st.number_input('Volume multiplier',1.0,20.,1.5,.1)
+        use_range_filter=st.checkbox('Enable price range surge filter', value=True)
+        range_length=st.number_input('Average price range length',1,500,20,disabled=not use_range_filter)
+        range_mult=st.number_input('Price range surge multiplier',1.0,20.,1.5,.1,disabled=not use_range_filter)
+        st.caption('Range surge uses High − Low and its simple moving average, including the current candle.')
         max_wait=st.number_input('Maximum non-surge candles before breakout',1,1000,10)
         st.caption('Breakouts must occur in the same trading day as the surge cluster (17:00 New York session boundary).')
         cool=st.number_input('Cooldown / pre-surge average',0.1,5.,1.1,.05)
         cost=st.number_input('Round-trip cost (price units)',0.,value=0.,format='%.6f')
         if st.button('Refresh data'): candles.clear()
+    warmup=max(length, range_length) if use_range_filter else length
     try:
         with st.spinner('Loading historical candles...'):
-            raw=candles(token,symbol,tf,int(n+length+1))
+            raw=candles(token,symbol,tf,int(n+warmup+1))
     except Exception as e:
         st.error('Historical data request failed: '+type(e).__name__); st.stop()
-    if len(raw)<=length: st.warning('Not enough completed candles.'); st.stop()
+    if len(raw)<=warmup: st.warning('Not enough completed candles.'); st.stop()
     if tf in ('D','W'):
         st.warning('Same-trading-day entries normally require intraday candles; daily and weekly candles cannot form a surge and a later breakout within one trading day.')
     start=max(0,len(raw)-n)
-    d,t,active,ranges=simulate(raw,length,mult,cool,cost,start,int(max_wait))
+    d,t,active,ranges=simulate(raw,length,mult,cool,cost,start,int(max_wait),use_range_filter,int(range_length),float(range_mult))
     st.caption(f'{len(d)-start:,} analysis candles · {symbol} · {tf} · OANDA price-update volume')
+    st.caption(f'Surge definition: {"Volume + range" if use_range_filter else "Volume only"} · {int(d.iloc[start:].surge.sum()):,} qualifying surge candles. Gold volume bars indicate qualifying combined surges when the filter is enabled.')
     total=len(t); wins=int((t.R>0).sum()) if total else 0; losses=int((t.R<0).sum()) if total else 0
     cols=st.columns(6)
     for col,label,value in zip(cols,['Closed trades','Wins','Losses','Win rate','Total R','Mean R'],[total,wins,losses,f'{wins/total:.1%}' if total else '—',f'{t.R.sum():.2f}' if total else '—',f'{t.R.mean():.3f}' if total else '—']): col.metric(label,value)
