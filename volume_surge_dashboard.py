@@ -36,7 +36,7 @@ def candles(token, instrument, tf, n):
     df.index = pd.to_datetime(df.index, utc=True); df.index.name='time'
     return df.sort_index().tail(n)
 
-def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0):
+def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10):
     d=df.copy(); d['avg']=d.volume.rolling(length).mean(); d['threshold']=d.avg*mult
     d['surge']=d.volume>d.threshold
     trades=[]; ranges=[]; setup=None; active=None; in_cluster=False
@@ -55,19 +55,25 @@ def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0):
         if surge:
             if not in_cluster:
                 baseline=d.avg.iloc[i-1] if i else np.nan
-                setup={'start':ts,'high':b.high,'low':b.low,'baseline':baseline,'surge_count':1,'end':ts}
+                setup={'start':ts,'high':b.high,'low':b.low,'baseline':baseline,'surge_count':1,'end':ts,'non_surge_count':0}
             else:
                 setup['high']=max(setup['high'],b.high); setup['low']=min(setup['low'],b.low); setup['surge_count']+=1; setup['end']=ts
             in_cluster=True
             continue
         in_cluster=False
         if active is not None or setup is None: continue
+        setup['non_surge_count'] += 1
+        if setup['non_surge_count'] > max_wait:
+            setup=None
+            continue
         direction='Long' if b.close>setup['high'] else 'Short' if b.close<setup['low'] else None
         if direction:
             risk= b.close-setup['low'] if direction=='Long' else setup['high']-b.close
             if risk>0 and pd.notna(setup['baseline']):
                 active={**setup,'direction':direction,'entry_time':ts,'entry':b.close,'risk':risk,'cooldown_level':setup['baseline']*cool}
                 ranges.append(active.copy())
+            setup=None
+        elif setup['non_surge_count'] >= max_wait:
             setup=None
     return d,pd.DataFrame(trades),active,ranges
 
@@ -88,6 +94,7 @@ def main():
         n=st.number_input('Historical candles',100,50000,5000,100)
         length=st.number_input('Average volume length',1,500,20)
         mult=st.number_input('Volume multiplier',1.0,20.,1.5,.1)
+        max_wait=st.number_input('Maximum non-surge candles before breakout',1,1000,10)
         cool=st.number_input('Cooldown / pre-surge average',0.1,5.,1.1,.05)
         cost=st.number_input('Round-trip cost (price units)',0.,value=0.,format='%.6f')
         if st.button('Refresh data'): candles.clear()
@@ -98,7 +105,7 @@ def main():
         st.error('Historical data request failed: '+type(e).__name__); st.stop()
     if len(raw)<=length: st.warning('Not enough completed candles.'); st.stop()
     start=max(0,len(raw)-n)
-    d,t,active,ranges=simulate(raw,length,mult,cool,cost,start)
+    d,t,active,ranges=simulate(raw,length,mult,cool,cost,start,int(max_wait))
     st.caption(f'{len(d)-start:,} analysis candles · {symbol} · {tf} · OANDA price-update volume')
     total=len(t); wins=int((t.R>0).sum()) if total else 0; losses=int((t.R<0).sum()) if total else 0
     cols=st.columns(6)
