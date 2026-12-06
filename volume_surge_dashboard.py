@@ -36,6 +36,14 @@ def candles(token, instrument, tf, n):
     df.index = pd.to_datetime(df.index, utc=True); df.index.name='time'
     return df.sort_index().tail(n)
 
+def trading_day(ts):
+    # Use the New York 17:00 session boundary, including DST.
+    local = pd.Timestamp(ts)
+    if local.tzinfo is None:
+        local = local.tz_localize('UTC')
+    local = local.tz_convert('America/New_York')
+    return local.date() + pd.Timedelta(days=int(local.hour >= 17))
+
 def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10):
     d=df.copy(); d['avg']=d.volume.rolling(length).mean(); d['threshold']=d.avg*mult
     d['surge']=d.volume>d.threshold
@@ -43,6 +51,12 @@ def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10):
     for i,(ts,b) in enumerate(d.iterrows()):
         if i<start or pd.isna(b.avg): continue
         surge=bool(b.surge)
+        day = trading_day(ts)
+        # Expire pending ranges at the session boundary; never merge
+        # consecutive surge candles belonging to different trading days.
+        if setup is not None and setup['trading_day'] != day:
+            setup = None
+            in_cluster = False
         if active is not None:
             midpoint=(active['high']+active['low'])/2
             opposite=b.close<midpoint if active['direction']=='Long' else b.close>midpoint
@@ -55,7 +69,7 @@ def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10):
         if surge:
             if not in_cluster:
                 baseline=d.avg.iloc[i-1] if i else np.nan
-                setup={'start':ts,'high':b.high,'low':b.low,'baseline':baseline,'surge_count':1,'end':ts,'non_surge_count':0}
+                setup={'start':ts,'trading_day':day,'high':b.high,'low':b.low,'baseline':baseline,'surge_count':1,'end':ts,'non_surge_count':0}
             else:
                 setup['high']=max(setup['high'],b.high); setup['low']=min(setup['low'],b.low); setup['surge_count']+=1; setup['end']=ts
             in_cluster=True
@@ -95,6 +109,7 @@ def main():
         length=st.number_input('Average volume length',1,500,20)
         mult=st.number_input('Volume multiplier',1.0,20.,1.5,.1)
         max_wait=st.number_input('Maximum non-surge candles before breakout',1,1000,10)
+        st.caption('Breakouts must occur in the same trading day as the surge cluster (17:00 New York session boundary).')
         cool=st.number_input('Cooldown / pre-surge average',0.1,5.,1.1,.05)
         cost=st.number_input('Round-trip cost (price units)',0.,value=0.,format='%.6f')
         if st.button('Refresh data'): candles.clear()
@@ -104,6 +119,8 @@ def main():
     except Exception as e:
         st.error('Historical data request failed: '+type(e).__name__); st.stop()
     if len(raw)<=length: st.warning('Not enough completed candles.'); st.stop()
+    if tf in ('D','W'):
+        st.warning('Same-trading-day entries normally require intraday candles; daily and weekly candles cannot form a surge and a later breakout within one trading day.')
     start=max(0,len(raw)-n)
     d,t,active,ranges=simulate(raw,length,mult,cool,cost,start,int(max_wait))
     st.caption(f'{len(d)-start:,} analysis candles · {symbol} · {tf} · OANDA price-update volume')
