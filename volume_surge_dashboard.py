@@ -77,7 +77,8 @@ def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0, max_wait=10,
                 baseline=d.avg.iloc[i-1] if i else np.nan
                 setup={'start':ts,'trading_day':day,'high':b.high,'low':b.low,'baseline':baseline,'surge_count':1,'end':ts,'non_surge_count':0}
             else:
-                setup['high']=max(setup['high'],b.high); setup['low']=min(setup['low'],b.low); setup['surge_count']+=1; setup['end']=ts
+                # Replace the breakout range with the latest surge candle's range.
+                setup['high']=b.high; setup['low']=b.low; setup['surge_count']+=1; setup['end']=ts
             in_cluster=True
             continue
         in_cluster=False
@@ -119,6 +120,7 @@ def main():
         range_mult=st.number_input('Price range surge multiplier',1.0,20.,1.5,.1,disabled=not use_range_filter)
         st.caption('Range surge uses High − Low and its simple moving average, including the current candle.')
         max_wait=st.number_input('Maximum non-surge candles before breakout',1,1000,10)
+        st.caption('Breakout range uses only the last surge candle high and low.')
         st.caption('Breakouts must occur in the same trading day as the surge cluster (17:00 New York session boundary).')
         cool=st.number_input('Cooldown / pre-surge average',0.1,5.,1.1,.05)
         cost=st.number_input('Round-trip cost (price units)',0.,value=0.,format='%.6f')
@@ -156,7 +158,7 @@ def main():
     for k in ['avg','threshold']: fig.add_trace(go.Scatter(x=view.index,y=view[k],name=k),row=2,col=1)
     for r in ranges:
         if r['entry_time']>=view.index[0]:
-            fig.add_shape(type='rect',x0=max(r['start'],view.index[0]),x1=r['entry_time'],y0=r['low'],y1=r['high'],fillcolor='rgba(234,179,8,.13)',line=dict(color='#eab308'),row=1,col=1)
+            fig.add_shape(type='rect',x0=max(r['end'],view.index[0]),x1=r['entry_time'],y0=r['low'],y1=r['high'],fillcolor='rgba(234,179,8,.13)',line=dict(color='#eab308'),row=1,col=1)
             fig.add_trace(go.Scatter(x=[r['entry_time']],y=[r['entry']],mode='markers',marker=dict(symbol='triangle-up' if r['direction']=='Long' else 'triangle-down',size=11),name='Simulated entry',showlegend=False),row=1,col=1)
     if total:
         sub=t[t.exit_time>=view.index[0]]
