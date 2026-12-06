@@ -52,7 +52,7 @@ def study(raw, n=5000, length=20, mult=1.5, range_length=20, range_mult=1.5, use
     d['next_time'] = d.index.to_series().shift(-1)
     d['volume_ratio'] = d.volume / d.avg_volume.replace(0,np.nan)
     d['range_ratio'] = d['range'] / d.avg_range.replace(0,np.nan)
-    eligible = d.avg_volume.notna() & d.next_strat.notna() & d.strat.eq('1')
+    eligible = d.avg_volume.notna() & d.next_strat.notna() & d.strat.notna()
     if use_range:
         eligible &= d.avg_range.notna()
     d = d.tail(n)
@@ -80,13 +80,13 @@ def distribution(events, baseline, field, labels):
         n=len(events); m=len(baseline)
         p=100*k/n if n else np.nan; q=100*b/m if m else np.nan
         lo,hi=wilson(k,n)
-        rows.append({'Outcome':name,'Count':k,'Samples':n,'Probability %':p,'All inside bars %':q,'Difference (pp)':p-q,'95% CI low':lo,'95% CI high':hi})
+        rows.append({'Outcome':name,'Count':k,'Samples':n,'Probability %':p,'All same-type bars %':q,'Difference (pp)':p-q,'95% CI low':lo,'95% CI high':hi})
     return pd.DataFrame(rows).set_index('Outcome')
 
 
 def main():
-    st.set_page_config(page_title='Surge Inside Bar Research',layout='wide')
-    st.title('Surge Inside Bar Research')
+    st.set_page_config(page_title='Surge Strat Transition Research',layout='wide')
+    st.title('Surge Strat Transition Research')
     st.caption('Historical conditional frequencies only. No orders or trading signals. OANDA volume is price-update activity.')
     try:
         token=str(st.secrets['OANDA_API_KEY']).strip(); account=str(st.secrets.get('OANDA_ACCOUNT_ID','')).strip()
@@ -104,7 +104,7 @@ def main():
         range_length=st.number_input('Average range length',1,500,20,disabled=not use_range)
         range_mult=st.number_input('Range multiplier',1.0,20.,1.5,.1,disabled=not use_range)
         min_samples=st.number_input('Minimum samples (warning)',1,10000,30)
-        color=st.selectbox('Inside bar color filter',['All','G','R','Doji'])
+        color=st.selectbox('Surge bar color filter',['All','G','R','Doji'])
         if st.button('Refresh data'): candles.clear()
     try:
         with st.spinner('Loading completed candles...'):
@@ -115,20 +115,39 @@ def main():
     if color!='All':
         events=events[events.color.eq(color)]; base=base[base.color.eq(color)]
     a,b,c=st.columns(3)
-    a.metric('Analysis candles',len(d)); b.metric('Eligible inside bars',len(base)); c.metric('Surge inside bars',len(events))
+    a.metric('Analysis candles',len(d)); b.metric('Eligible bars',len(base)); c.metric('Surge bars',len(events))
     if len(events)<min_samples: st.warning('Sample count is below the configured minimum. Estimates may be imprecise.')
-    st.caption('A surge inside bar must satisfy the volume threshold and, when enabled, the high-low range threshold. Both averages include the current candle. The next completed candle is counted regardless of its own surge status or trading day.')
+    st.caption('Both moving averages include the current candle. The immediately following completed candle is counted regardless of surge status or trading day.')
+    types = ['1','2U','2D','3']
+    st.subheader('Next Strat type by surge bar type')
+    rows = []
+    for kind in types:
+        e = events[events.strat.eq(kind)]
+        row = {'Surge type': kind, 'Samples': len(e)}
+        for outcome in types:
+            row[outcome + ' %'] = 100 * e.next_strat.eq(outcome).mean() if len(e) else np.nan
+        rows.append(row)
+    matrix = pd.DataFrame(rows).set_index('Surge type')
+    st.dataframe(matrix.round(2), use_container_width=True)
+    st.bar_chart(matrix[[x+' %' for x in types]])
+    st.download_button('Export transition matrix', matrix.to_csv(), 'surge_strat_transitions.csv', 'text/csv')
+    st.subheader('Detailed statistics by surge type')
+    kind = st.selectbox('Surge Strat type', types)
+    selected = events[events.strat.eq(kind)]
+    reference = base[base.strat.eq(kind)]
+    if len(selected) < min_samples:
+        st.warning(f'Only {len(selected)} resolved samples for surge type {kind}; below the configured minimum.')
     tables=[]
-    for title,field,labels in [('Next Strat type','next_strat',['1','2U','2D','3']),('Next candle color','next_color',['G','R','Doji']),('Joint Strat and color',('next_strat','next_color'),[(s,c) for s in ['1','2U','2D','3'] for c in ['G','R','Doji']])]:
+    for title,field,labels in [('Next Strat type','next_strat',types),('Next candle color','next_color',['G','R','Doji']),('Joint Strat and color',('next_strat','next_color'),[(s,c) for s in types for c in ['G','R','Doji']])]:
         st.subheader(title)
-        tab=distribution(events,base,field,labels); tables.append(tab.assign(Analysis=title))
+        tab=distribution(selected,reference,field,labels); tables.append(tab.assign(Analysis=title, Surge_type=kind))
         st.dataframe(tab.round(2),use_container_width=True)
-        if len(events): st.bar_chart(tab[['Probability %','All inside bars %']])
-    st.caption('Baseline includes all eligible inside bars, including surge inside bars. Wilson intervals assume independent observations; serial dependence and changing market conditions can make them overly optimistic.')
-    st.subheader('Historical surge inside bar observations')
-    st.dataframe(events[['open','high','low','close','volume','volume_ratio','range_ratio','color','next_time','next_strat','next_color']],use_container_width=True)
-    st.download_button('Export observations',events.to_csv(),'surge_inside_bar_observations.csv','text/csv')
-    st.download_button('Export statistics',pd.concat(tables).to_csv(),'surge_inside_bar_statistics.csv','text/csv')
+        if len(selected): st.bar_chart(tab[['Probability %','All same-type bars %']])
+    st.caption('Baseline includes all eligible bars of the selected Strat type, including surge bars. Wilson intervals assume independent observations; serial dependence and changing conditions can make them overly optimistic.')
+    st.subheader('Historical surge observations (all types)')
+    st.dataframe(events[['open','high','low','close','volume','volume_ratio','range_ratio','strat','color','next_time','next_strat','next_color']],use_container_width=True)
+    st.download_button('Export observations',events.to_csv(),'surge_strat_observations.csv','text/csv')
+    st.download_button('Export selected type statistics',pd.concat(tables).to_csv(),'surge_strat_statistics.csv','text/csv')
     if len(d):
         last=d.iloc[-1]
         st.subheader('Latest completed candle')
