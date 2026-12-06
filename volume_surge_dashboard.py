@@ -44,8 +44,9 @@ def simulate(df, length=20, mult=1.5, cool=1.1, cost=0., start=0):
         if i<start or pd.isna(b.avg): continue
         surge=bool(b.surge)
         if active is not None:
-            opposite=b.close<active['low'] if active['direction']=='Long' else b.close>active['high']
-            reason='Opposite close' if opposite else 'New surge' if surge else 'Volume cooldown' if b.avg<=active['cooldown_level'] else None
+            midpoint=(active['high']+active['low'])/2
+            opposite=b.close<midpoint if active['direction']=='Long' else b.close>midpoint
+            reason='Opposite half close' if opposite else 'New surge' if surge else 'Volume cooldown' if b.avg<=active['cooldown_level'] else None
             if reason:
                 sign=1 if active['direction']=='Long' else -1
                 pnl=sign*(b.close-active['entry'])-cost
