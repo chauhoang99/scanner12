@@ -64,10 +64,6 @@ def lower_data(token,symbol,ltf,start,end):
             cursor=stop
     return frame(rows)
 
-def day(ts):
-    t=pd.Timestamp(ts).tz_convert('America/New_York')
-    return t.date()+pd.Timedelta(days=int(t.hour>=17))
-
 def color(o,c): return 'G' if c>o else 'R' if c<o else 'Doji'
 def zone(p,l,h):
     if not np.isfinite(p): return None
@@ -82,22 +78,21 @@ def auto_ltf(tf):
     n=SECONDS[tf]/60
     return 'M1' if n<=30 else 'M5' if n<=180 else 'M15' if n<=480 else 'H1' if n<=1440 else 'H2' if n<=4320 else 'H4'
 
-def observations(raw,length=20,mult=1.5,horizon=10,same_day=True,start=0,lower=None):
-    """Cluster inputs use only surge bars; outcomes stop at next surge/day/horizon.
+def observations(raw,length=20,mult=1.5,horizon=10,start=0,lower=None):
+    """Cluster inputs use only surge bars; outcomes stop at next surge or horizon.
     Right-censored breakout outcomes are not counted as No BO."""
     d=raw.copy().reset_index(drop=True)
     d['avg']=d.volume.rolling(length,min_periods=length).mean()
     d['surge']=d.avg.notna() & (d.volume>d.avg*mult)
-    days=[day(t) for t in d.time]
     clusters=[]; bars=[]; i=max(start,0); n=len(d)
     # Don't treat a cluster already in progress at the analysis boundary as complete.
-    if i>0 and i<n and d.surge.iloc[i] and d.surge.iloc[i-1] and (not same_day or days[i]==days[i-1]):
-        while i<n and d.surge.iloc[i] and (not same_day or days[i]==days[i-1]): i+=1
+    if i>0 and i<n and d.surge.iloc[i] and d.surge.iloc[i-1]:
+        while i<n and d.surge.iloc[i]: i+=1
     lt=None if lower is None else lower.time.to_numpy(dtype='datetime64[ns]')
     while i<n:
         if not d.surge.iloc[i]: i+=1; continue
         a=i; j=i+1
-        while j<n and d.surge.iloc[j] and (not same_day or days[j]==days[a]): j+=1
+        while j<n and d.surge.iloc[j]: j+=1
         if j==n: break # cluster end not yet observed
         g=d.iloc[a:j]; hi=float(g.high.max()); lo=float(g.low.min()); op=float(g.open.iloc[0]); cl=float(g.close.iloc[-1]); cid=len(clusters)
         rec={'cluster_id':cid,'start':g.time.iloc[0],'end':g.time.iloc[-1],'known_at':d.time.iloc[j], 'surge_count':len(g),'high':hi,'low':lo,'color':color(op,cl),'close_zone':zone(cl,lo,hi),'strat':strat(hi,lo,d.high.iloc[a-1],d.low.iloc[a-1]) if a>0 else None,'vpoc_zone':None,'tpoc_zone':None,'vpoc':np.nan,'tpoc':np.nan}
@@ -113,7 +108,7 @@ def observations(raw,length=20,mult=1.5,horizon=10,same_day=True,start=0,lower=N
                 if sub.volume.max()>0:
                     vp=float(sub.close.iloc[int(np.argmax(sub.volume.to_numpy()))]); rec.update(vpoc=vp,vpoc_zone=zone(vp,lo,hi))
         bo=None; bo_bar=None; k=j; step=0
-        while k<n and step<horizon and not d.surge.iloc[k] and (not same_day or days[k]==days[a]):
+        while k<n and step<horizon and not d.surge.iloc[k]:
             b=d.iloc[k]; prev=d.iloc[k-1]; step+=1
             direction='Up' if b.close>hi else 'Down' if b.close<lo else 'Inside'
             if bo is None and direction!='Inside': bo=direction; bo_bar=step
@@ -187,7 +182,7 @@ def main():
         tfs=[x for x in SECONDS if x!='M1']; tf=st.selectbox('Timeframe',tfs,index=tfs.index('H4'))
         n=st.number_input('Historical candles',100,50000,5000,100)
         length=st.number_input('Average volume length',1,500,20); mult=st.number_input('Volume surge multiplier',1.,20.,1.5,.1)
-        horizon=st.number_input('Maximum non-surge candles',1,100,10); same=st.checkbox('Same trading day only (New York 17:00)',True)
+        horizon=st.number_input('Maximum non-surge candles',1,100,10)
         minimum=st.number_input('Minimum cluster samples',1,50000,30); model=st.selectbox('Research model',list(MODELS),index=2)
         needs=any(x in MODELS[model] for x in ['vpoc_zone','tpoc_zone'])
         ltf=auto_ltf(tf)
@@ -204,15 +199,14 @@ def main():
             # Last chart bar cannot be a completed cluster with known following bar;
             # fetching through its opening is sufficient.
             with st.spinner('Loading lower-timeframe prices for POC models...'): lower=lower_data(token,symbol,ltf,iso(raw.time.iloc[start]),iso(raw.time.iloc[-1]))
-        c,b,d=observations(raw,length,mult,horizon,same,start,lower)
+        c,b,d=observations(raw,length,mult,horizon,start,lower)
     except Exception as e: st.error('Data or analysis failed: '+type(e).__name__); st.stop()
     st.caption(f'{symbol} · {tf} · {len(raw)-start:,} chart candles · {int(d.surge.iloc[start:].sum()):,} surge candles')
-    if same and tf in ('D','W'): st.warning('Same-day restriction usually leaves no follow-up bars on daily/weekly timeframes.')
     if c.empty: st.warning('No completed surge clusters.'); st.stop()
     c=patterns(c,model)
     if c.empty: st.warning('No clusters have valid inputs for this model.'); st.stop()
     allstats=summary(c,b); stats=allstats[allstats.Samples>=minimum].sort_values('Samples',ascending=False)
-    st.subheader('Historical pattern frequencies'); st.caption('Samples = eligible clusters; First bar samples and BO samples are separate denominators. Censored breakout windows are excluded from BO rates. Clusters with zero follow-up bars at a known day boundary count as no breakout.')
+    st.subheader('Historical pattern frequencies'); st.caption('Samples = eligible clusters; First bar samples and BO samples are separate denominators. Censored breakout windows are excluded from BO rates.')
     st.dataframe(stats.round(2),use_container_width=True,hide_index=True)
     if stats.empty: st.info('No patterns meet minimum samples. Lower the filter to inspect sparse data.')
     base=c.copy(); base['Pattern']='All eligible clusters'; st.subheader('Unconditional baseline'); st.dataframe(summary(base,b).round(2),hide_index=True,use_container_width=True)
